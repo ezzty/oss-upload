@@ -58,20 +58,21 @@ Release 附件即开即用，**不需要本地装 Node.js**。想自己构建依
 
 | 变量名 | 示例值 | 说明 |
 | :--- | :--- | :--- |
-| `AUTH_USER` | `admin` | 登录用户名 |
-| `AUTH_PASS` | `<your-strong-password>` | 登录密码，**必须自己生成**：`openssl rand -base64 24` |
-| `JWT_SECRET` | `openssl rand -base64 32` | **签名密钥，32 字节 base64（256 bit）**。⚠️ **唯一能绕过全部防御的密钥**——泄露=攻击者可自己签发 token。必须用 `openssl rand -base64 32` 生成，< 32 字符等于裸奔 |
+| `AUTH_USER` | `admin` | 登录用户名，不能包含 `.` |
+| `AUTH_PASS` | `<your-strong-password>` | 登录密码，至少 16 字节，**必须自己生成**：`openssl rand -base64 24` |
+| `JWT_SECRET` | `openssl rand -base64 32` | **签名密钥，至少 32 字节**。⚠️ **唯一能绕过全部防御的密钥**——泄露=攻击者可自己签发 token |
 | `OSS_ACCESS_KEY_ID` | `LTAI...` | 阿里云 AccessKey ID |
 | `OSS_ACCESS_KEY_SECRET` | `<your-accesskey-secret>` | 阿里云 AccessKey Secret |
 | `OSS_BUCKET` | `ioss` | 目标 Bucket 名称 |
 | `OSS_REGION` | `oss-cn-hangzhou` | Bucket 所在地域 ID |
-| `CDN_DOMAIN` | `https://imageoss.com` | 图片访问域名，**必须带协议头**，结尾不要带 `/` |
+| `CDN_DOMAIN` | `https://imageoss.com` | 图片访问域名，**必须是 HTTPS origin**，不能带路径、查询参数或用户信息 |
 
-外加 1 个**强烈建议**配置：
+外加 2 个可选配置：
 
 | 变量名 | 示例值 | 说明 |
 | :--- | :--- | :--- |
 | `ALLOWED_ORIGINS` | `your-site.com` | 允许跨域的来源域名，逗号分隔，**支持子域通配** |
+| `TRUST_PROXY_HEADERS` | `false` | 仅当函数只能通过你自己的可信反向代理访问时设为 `true`，才读取 `X-Real-IP` / `X-Forwarded-For` |
 
 > **`ALLOWED_ORIGINS` 只在「启用代码级 CORS」时才生效。** 默认 CORS 由 FC 控制台处理（见下方第 5 步），此时该变量**不参与任何逻辑**。若你选择启用代码级 CORS，就必须设它——代码里的兜底值是占位符 `example.com`，不配置会把浏览器上传全部拦死。
 
@@ -104,7 +105,7 @@ Release 附件即开即用，**不需要本地装 Node.js**。想自己构建依
 
 | 方法 | 路径 | 说明 |
 | :--- | :--- | :--- |
-| GET | `/challenge` | 🆕 **发 PoW 题**，返回 `{challenge, difficulty}`。登录前必须先拿到 |
+| GET | `/challenge` | **发 PoW 题**，返回 `{challenge, difficulty}`。登录前必须先拿到；每个来源每分钟最多 10 次 |
 | POST | `/login` | 传 `{user, pass, challenge, nonce}`，返回 `{success, token}`（有效期 **2h**）。⚠️ **必须带 PoW 答案**，不带直接返回 `PoW required` + 新 challenge |
 | POST | `/upload` | 需 Authorization Bearer token，body 为图片二进制 + `Content-Type: image/*`。🆕 **配额 299 次/天/token**，超限 429 |
 | GET | `/verify` | 传 Bearer token，返回 `{success: true/false}`，用于刷新页面后校验 token |
@@ -205,23 +206,23 @@ https://img.example.com/m/26j13/ab12cd.jpg?x-oss-process=style/w950
 
 | 防线 | 做法 |
 | :--- | :--- |
-| **配置强校验** | 8 个环境变量缺一即 `exit(1)`，宁可启动失败也不带残缺配置对外服务 |
+| **配置强校验** | 8 个环境变量缺一即 `exit(1)`；同时校验用户名格式、密码长度、JWT 密钥长度和 HTTPS CDN 域名 |
 | **登录体体积限制** | `/login` body 超 4 KB 直接 413，**在 `JSON.parse` 之前**，且用未解码长度先判（不为垃圾请求分配 Buffer） |
 | **Token 防伪** | HMAC-SHA256 签名，`crypto.timingSafeEqual` 常数时间比较（防时序攻击）；签名先校验 64 位 hex 再按 hex 解码 |
 | **Token 有效期** | 内含过期时间且过期时间在签名内，**改不了**；**2 小时**后失效（缩短被盗窗口）。⚠️ **不防重放**——token 在有效期内可重复使用，见下方说明 |
 | **IP 防爆破** | 登录失败 5 次锁 15 分钟，`Map` 计数，上限 1000 条 + 惰性清理 |
-| **IP 可信来源** | 优先取 FC 平台注入的 `requestContext.http.sourceIp`，不信任客户端可伪造的 `X-Forwarded-For` 最左值 |
+| **IP 可信来源** | 只使用平台注入的 `requestContext.http.sourceIp`；只有显式设置 `TRUST_PROXY_HEADERS=true` 才读取可信代理头 |
 | **原型污染免疫** | 防爆破表用 `Map` + IP 格式校验，`X-Forwarded-For: __proto__` 之类特殊键直接失效 |
 | **体积多重校验** | 全局未解码长度粗判 → `Content-Length` → 真实 body 长度兜底，三层 |
 | **类型双重校验** | `Content-Type` 白名单（大小写归一）+ 魔数检测（JPEG/PNG/GIF/WebP/BMP） |
 | **方法限制** | `/login` `/upload` 仅接受 POST，其余返回 405 |
 | **惰性解码** | 鉴权通过后才把 body 解成 Buffer，未认证的大 body 不占用内存（适配 128 MB 小规格） |
 | **来源白名单** | `ALLOWED_ORIGINS` 支持子域通配，**仅在启用代码级 CORS 时生效**；默认由 FC 控制台 CORS 负责 |
-| 🆕 **强制 PoW** | 每次登录必须算 sha256 前 4 位 hex 0（≈6.5 万次 hash，浏览器 100-400ms）。**不看历史记录**（FC 多实例内存不共享，所以不依赖 `loginAttempts` 判断） |
-| 🆕 **指数退避** | 登录失败 `500ms × 3^t`，封顶 2 分钟。**服务端 sleep**——攻击方算 PoW 多快都没用，硬延迟 |
-| 🆕 **全局锁定** | 全站累计 20 次登录失败 → 全站锁 15 分钟（IP 轮换兜底） |
-| 🆕 **PoW 防重放** | challenge 一次性，`powChallenges.delete()` 用过即废；5 分钟过期 |
-| 🆕 **上传配额** | per-token 每日 **299 次**（按 jti 计），超限 429。防 token 被盗后滥用/塞满 OSS |
+| **强制 PoW** | 每次登录必须算 sha256 前 4 位 hex 0（≈6.5 万次 hash，浏览器 100-400ms），不依赖实例内历史记录 |
+| **PoW 容量限制** | challenge 最多保留 1000 条，超限淘汰最旧项；每个来源每分钟最多发 10 道题 |
+| **失败锁定** | 同一来源失败 5 次锁 15 分钟，返回 `429` 和 `Retry-After`；不在服务端 sleep 占用执行资源 |
+| **PoW 防重放** | challenge 一次性，`powChallenges.delete()` 用过即废；5 分钟过期 |
+| **上传配额** | per-token 每日 **299 次**（按 jti 计），超限 429；记录表有 1000 条容量上限 |
 | **安全响应头** | `X-Content-Type-Options: nosniff` + HSTS + `Cache-Control: no-store`（token 响应不被中间层缓存） |
 
 ### ⚠️ 关于「防重放」—— 分清两种
@@ -245,7 +246,7 @@ token 里的 `jti` 只是随机数，**没有服务端存储**：
 ### ⚠️ 两个已知的平台行为
 
 1. **通过 FC 自定义域名访问时，`nosniff` / HSTS 响应头可能被平台层剥掉**，用 `curl -I` 看不到。这不是代码 bug。
-2. **IP 锁定和全局锁定是单实例内存级的** —— FC 多实例间不共享，会被稀释。**但强制 PoW 不依赖内存状态**（每次请求都要算题），所以分布式撞库依然被拖慢 300 倍。PoW + 指数退避（服务端 sleep）共同弥补了多实例的稀释问题。
+2. **IP 锁定和上传配额是单实例内存级的** —— FC 多实例间不共享，会被稀释。强制 PoW 不依赖内存状态，但仍然只是提高尝试成本。公网部署还应配置网关限流、并发上限和账单告警。
 
 ---
 
@@ -263,7 +264,7 @@ token = username . 过期时间戳 . jti . HMAC-SHA256(username.exp.jti, JWT_SEC
 
 1. `crypto.timingSafeEqual` **常数时间比较** —— 不用 `===`，避免通过响应耗时逐字节猜签名（时序攻击）
 2. `jti`（`randomBytes(8)`，16 位 hex）保证每次签发不同 —— ⚠️ 但它**不防重放**，见上一节
-3. **24 小时过期** —— 过期时间是签名的一部分，改不了
+3. **2 小时过期** —— 过期时间是签名的一部分，改不了
 4. **校验用户名** —— token 必须对得上当前配置的 `AUTH_USER`，换密码/换用户后旧 token 自动失效
 
 ### MIME 白名单 + 魔数检测
@@ -324,7 +325,7 @@ const isValidIp = (ip) =>
 
 防爆破表的键来自请求头。如果用 `{}` 而客户端送 `X-Forwarded-For: __proto__`，执行 `loginAttempts[ip].count += 1` 就会把 `count` 写进 `Object.prototype`，**污染进程里所有空对象**（实测 `{}.__proto__.count` 变成 `NaN`，且之后每个空对象都凭空多出 `count` 属性）。`Map` 天然免疫，再加 IP 格式校验把特殊键挡在门外。
 
-**IP 从哪拿**：优先 `requestContext.http.sourceIp`（FC 平台注入、客户端改不了），`X-Forwarded-For` 最左值是客户端可控的，只能当兜底。
+**IP 从哪拿**：只使用 `requestContext.http.sourceIp`（FC 平台注入、客户端改不了）。如果前面有自己的反向代理，确认代理覆盖了来源头后再显式设置 `TRUST_PROXY_HEADERS=true`；代码会从右往左取可信代理追加的地址。
 
 
 ### 🆕 强制 PoW：让每次尝试都昂贵
@@ -341,23 +342,11 @@ const verifyPoW = (challenge, nonce) => {
 };
 ```
 
-**为什么"强制"而不是"失败后才要求"**：FC 多实例内存不共享，`loginAttempts.has(ip)` 判断不可靠（可能刚好路由到没记录的实例）。所以**不看历史**，一律要求 PoW —— 攻击方换 IP、换实例、GPU 加速都无效（每次都要算）。
+**为什么"强制"而不是"失败后才要求"**：FC 多实例内存不共享，`loginAttempts.has(ip)` 判断不可靠（可能刚好路由到没记录的实例）。所以一律要求 PoW。
 
-**为什么 GPU 加速没用**：攻击方可以用 ASIC 把 sha256 算快 10^6 倍，但**指数退避是服务端 sleep**（见下）——你算多快我都要等 2 分钟。
+### 失败锁定：不阻塞函数实例
 
-### 🆕 指数退避：服务端硬延迟
-
-```js
-const getBackoffDelay = (failCount) =>
-    Math.min(500 * 3 ** failCount, 120000);   // 500ms 起，3 倍增长，封顶 2 分钟
-
-// 失败分支
-await new Promise((r) => setTimeout(r, getBackoffDelay(failCount)));
-```
-
-**关键**：`await sleep` 在**服务端**执行，攻击方的算力再强也没用。第 5 次失败后强制等 2 分钟（FC 实例空转，成本 0.0008 元）。
-
-**为什么 base 3 而不是 base 2**：增长更狠（第 5 次就到顶），配合 `CAP_MS: 120000` 封顶防止把自己人锁死（不封顶 3^8 = 1.8 小时）。
+同一来源连续失败 5 次后锁定 15 分钟，并返回 `429` / `Retry-After`。服务端不再使用 `await sleep`，避免攻击者通过并发失败请求占用执行时间和费用。更强的全局限流应放在 FC 网关、WAF 或反向代理层。
 
 ### 🆕 上传配额：防滥用/塞满 OSS
 
@@ -375,9 +364,9 @@ const checkUploadQuota = (jti) => {
 
 **为什么按 jti 而不是 IP**：token 是按设备签发的（jti 唯一），按 jti 计数更精确；换 IP 不影响配额。
 
-**为什么 299 次/天**：299 × 20MB = 6GB/天 ≈ 0.72 元/天 ≈ 22 元/月封顶。即使 token 被盗滥用，成本可控。
+**为什么 299 次/天**：为单实例提供一层基础用量保护。它不是跨实例持久化的硬上限。
 
-**已知局限**：FC 多实例内存不共享，配额计数会被稀释（N 实例 ÷ N）。**配合 OSS 生命周期规则**（自动清理旧对象）+ 账单告警更稳。
+**已知局限**：FC 多实例内存不共享，配额计数会被稀释（N 实例 ÷ N）。要与成本强绑定，应配合 OSS 生命周期规则、预算告警和网关限流；需要严格硬上限时，必须使用 Redis、Tablestore 等共享存储。
 
 
 ### 来源白名单（仅启用代码级 CORS 时生效）
@@ -481,6 +470,17 @@ cd nodejs && zip -r ../layer.zip node_modules
 内部结构必须是 `nodejs/node_modules/`，否则函数启动会报 `Cannot find module 'ali-oss'`（返回 500）。
 
 升级依赖后：控制台发布新层版本 → 函数切到新版本，**不用改业务代码**。
+
+### 本地测试
+
+业务代码不需要安装 `ali-oss` 也能运行单元测试，测试中会使用内存替代实现：
+
+```bash
+npm test
+npm run check
+```
+
+测试覆盖 challenge 容量上限、按来源发题限流、PoW 一次性校验、方法限制、Token 篡改、上传魔数校验和无阻塞失败登录。
 
 ---
 
@@ -589,8 +589,8 @@ print('存在:', b.object_exists('m/26j13/ab12cd.jpg'))
 | :--- | :--- | :--- |
 | 500，日志 `Cannot find module 'ali-oss'` | 层没绑，或 zip 内结构不是 `nodejs/node_modules/` | 绑定层 / 重建层 |
 | 500，日志 `❌ FATAL: Missing required environment variable` | 环境变量缺项 | 补齐 8 个必填 |
-| 500，日志 `CDN_DOMAIN must include protocol` | `CDN_DOMAIN` 没带协议头 | 改成 `https://...` |
-| 登录成功但上传 401 | token 过期（24h）或 `JWT_SECRET` 被改过 | 重新登录 |
+| 500，日志 `CDN_DOMAIN must use HTTPS` | `CDN_DOMAIN` 不是 HTTPS origin | 改成 `https://你的域名` |
+| 登录成功但上传 401 | token 过期（2h）或 `JWT_SECRET` 被改过 | 重新登录 |
 | 上传 400 `Invalid file content` | 文件不是白名单类型，或魔数对不上 | 检查文件真实格式 |
 | 上传 413 `File too large` | 超过 20 MB | 前端也应拦一道 |
 | 上传 429 `Too many attempts` | 该 IP 登录失败满 5 次，锁 15 分钟 | 等待或重启函数 |

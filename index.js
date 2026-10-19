@@ -15,6 +15,24 @@ for (const key of requiredEnvVars) {
     }
 }
 
+const failConfig = (message) => {
+    console.error(`❌ FATAL: ${message}`);
+    process.exit(1);
+};
+
+if (process.env.AUTH_USER.includes('.')) {
+    failConfig('AUTH_USER must not contain "." because it is reserved by the token format.');
+}
+if (Buffer.byteLength(process.env.AUTH_PASS, 'utf8') < 16) {
+    failConfig('AUTH_PASS must be at least 16 bytes.');
+}
+if (Buffer.byteLength(process.env.JWT_SECRET, 'utf8') < 32) {
+    failConfig('JWT_SECRET must be at least 32 bytes.');
+}
+if (process.env.AUTH_PASS === process.env.AUTH_USER || process.env.AUTH_PASS === process.env.JWT_SECRET) {
+    failConfig('AUTH_PASS must be different from AUTH_USER and JWT_SECRET.');
+}
+
 const CONFIG = {
     AUTH_USER: process.env.AUTH_USER,
     AUTH_PASS: process.env.AUTH_PASS,
@@ -37,12 +55,13 @@ const CONFIG = {
         BACKOFF_BASE_MS: 500,
         BACKOFF_EXP: 3,
         BACKOFF_CAP_MS: 120000,
-        // 🆕 账号级全局锁定
-        GLOBAL_MAX_FAILURES: 20,
-        GLOBAL_LOCK_MS: 15 * 60 * 1000,
         // 🆕 PoW 工作量证明
         POW_DIFFICULTY: 4,
         POW_TTL_MS: 5 * 60 * 1000,
+        MAX_POW_CHALLENGES: 1000,
+        MAX_CHALLENGE_ISSUES_PER_WINDOW: 10,
+        CHALLENGE_ISSUE_WINDOW_MS: 60 * 1000,
+        MAX_TRACKED_CLIENTS: 1000,
         // 🆕 上传配额（per-token 每日限额）
         UPLOAD_DAILY_LIMIT: 299
     }
@@ -50,10 +69,20 @@ const CONFIG = {
 
 // 🌐 CDN 域名标准化
 function normalizeCdnDomain(domain) {
-    if (!domain.startsWith('http://') && !domain.startsWith('https://')) {
-        throw new Error(`CDN_DOMAIN must include protocol. Got: ${domain}`);
+    let parsed;
+    try {
+        parsed = new URL(domain);
+    } catch (e) {
+        throw new Error('CDN_DOMAIN must be a valid URL.');
     }
-    return domain.replace(/\/$/, '');
+    if (parsed.protocol !== 'https:') {
+        throw new Error('CDN_DOMAIN must use HTTPS.');
+    }
+    if (parsed.username || parsed.password || parsed.search || parsed.hash ||
+        (parsed.pathname && parsed.pathname !== '/')) {
+        throw new Error('CDN_DOMAIN must contain only the HTTPS origin.');
+    }
+    return parsed.origin;
 }
 
 try {
@@ -99,6 +128,8 @@ const ossClient = new OSS({
 // 用 Map 而非普通对象：天然免疫原型污染（X-Forwarded-For 传 __proto__ 不会污染 Object.prototype）
 const loginAttempts = new Map();
 const MAX_TRACKED_IPS = 1000;
+const challengeIssues = new Map();
+const TRUST_PROXY_HEADERS = process.env.TRUST_PROXY_HEADERS === 'true';
 
 // 只接受形如 IPv4 / IPv6 的值，杜绝 __proto__、constructor 等特殊键
 const isValidIp = (ip) =>
@@ -156,6 +187,60 @@ const isIpLocked = (ip) => {
     return true;
 };
 
+const constantTimeEqual = (left, right) => {
+    const leftHash = crypto.createHash('sha256').update(String(left ?? '')).digest();
+    const rightHash = crypto.createHash('sha256').update(String(right ?? '')).digest();
+    return crypto.timingSafeEqual(leftHash, rightHash);
+};
+
+const getClientIp = (event, headers) => {
+    const platformIp = event.requestContext?.http?.sourceIp;
+    if (isValidIp(platformIp)) return platformIp;
+
+    // Only trust proxy headers when the deployment says every request reaches
+    // this function through its own reverse proxy.
+    if (!TRUST_PROXY_HEADERS) return 'unknown';
+
+    const realIp = String(headers['x-real-ip'] || '').trim();
+    if (isValidIp(realIp)) return realIp;
+
+    const forwarded = String(headers['x-forwarded-for'] || '')
+        .split(',')
+        .map((value) => value.trim())
+        .filter(Boolean);
+    for (let i = forwarded.length - 1; i >= 0; i--) {
+        if (isValidIp(forwarded[i])) return forwarded[i];
+    }
+    return 'unknown';
+};
+
+const cleanupChallengeIssues = (now) => {
+    for (const [client, record] of challengeIssues) {
+        if (now - record.windowStart > CONFIG.SECURITY.CHALLENGE_ISSUE_WINDOW_MS) {
+            challengeIssues.delete(client);
+        }
+    }
+};
+
+const allowChallengeIssue = (client) => {
+    const now = Date.now();
+    let record = challengeIssues.get(client);
+    if (!record || now - record.windowStart >= CONFIG.SECURITY.CHALLENGE_ISSUE_WINDOW_MS) {
+        record = { count: 0, windowStart: now };
+        challengeIssues.set(client, record);
+    }
+    if (record.count >= CONFIG.SECURITY.MAX_CHALLENGE_ISSUES_PER_WINDOW) return false;
+    record.count += 1;
+
+    if (challengeIssues.size > CONFIG.SECURITY.MAX_TRACKED_CLIENTS) {
+        cleanupChallengeIssues(now);
+        while (challengeIssues.size > CONFIG.SECURITY.MAX_TRACKED_CLIENTS) {
+            challengeIssues.delete(challengeIssues.keys().next().value);
+        }
+    }
+    return true;
+};
+
 const recordLoginAttempt = (ip, success) => {
     if (success) { loginAttempts.delete(ip); return; }
     const now = Date.now();
@@ -175,23 +260,8 @@ const recordLoginAttempt = (ip, success) => {
     }
 };
 
-// ──────────── 🆕 账号级全局锁定（堵 IP 轮换）────────────
-const globalAttempts = { count: 0, lockUntil: 0 };
-const isGlobalLocked = () => Date.now() < globalAttempts.lockUntil;
-const recordGlobalFailure = () => {
-    globalAttempts.count += 1;
-    if (globalAttempts.count >= CONFIG.SECURITY.GLOBAL_MAX_FAILURES) {
-        globalAttempts.lockUntil = Date.now() + CONFIG.SECURITY.GLOBAL_LOCK_MS;
-        console.warn(`🌐 Global lock: ${globalAttempts.count} failures.`);
-    }
-};
-const resetGlobalOnSuccess = () => {
-    globalAttempts.count = 0;
-    globalAttempts.lockUntil = 0;
-};
-
-// ──────────── 🆕 指数退避（base 3，封顶 2 分钟）────────────
-const getBackoffDelay = (failCount) =>
+// 仅用于向客户端提示重试时间，不在服务端 sleep 占用执行资源。
+const getRetryAfterMs = (failCount) =>
     Math.min(
         CONFIG.SECURITY.BACKOFF_BASE_MS * (CONFIG.SECURITY.BACKOFF_EXP ** failCount),
         CONFIG.SECURITY.BACKOFF_CAP_MS
@@ -200,19 +270,24 @@ const getBackoffDelay = (failCount) =>
 // ──────────── 🆕 PoW 工作量证明 ────────────
 const powChallenges = new Map();
 const issueChallenge = () => {
-    const c = crypto.randomBytes(16).toString('hex');
     const now = Date.now();
-    powChallenges.set(c, now);
-    // 惰性清理过期 challenge（FC 无可靠 setInterval，同 cleanupLoginAttempts 思路）
-    if (powChallenges.size > 200) {
+
+    if (powChallenges.size >= CONFIG.SECURITY.MAX_POW_CHALLENGES) {
         for (const [k, ts] of powChallenges) {
-            if (now - ts > CONFIG.SECURITY.POW_TTL_MS) powChallenges.delete(k);
+            if (now - ts <= CONFIG.SECURITY.POW_TTL_MS) break;
+            powChallenges.delete(k);
+        }
+        while (powChallenges.size >= CONFIG.SECURITY.MAX_POW_CHALLENGES) {
+            powChallenges.delete(powChallenges.keys().next().value);
         }
     }
+
+    const c = crypto.randomBytes(16).toString('hex');
+    powChallenges.set(c, now);
     return c;
 };
 const verifyPoW = (challenge, nonce) => {
-    if (typeof challenge !== 'string' || !Number.isFinite(nonce)) return false;
+    if (typeof challenge !== 'string' || !Number.isSafeInteger(nonce) || nonce < 0) return false;
     const ts = powChallenges.get(challenge);
     if (!ts) return false;
     powChallenges.delete(challenge);            // 一次性，防重放
@@ -223,6 +298,7 @@ const verifyPoW = (challenge, nonce) => {
 
 // ──────────── 🆕 上传配额（per-token 每日限额，防滥用/塞满 OSS）────────────
 const uploadQuota = new Map();          // jti → { count, date }
+const MAX_TRACKED_TOKENS = 1000;
 const checkUploadQuota = (jti) => {
     if (typeof jti !== 'string' || !/^[0-9a-f]{16}$/.test(jti)) return false;
     const today = new Date().toISOString().slice(0, 10);
@@ -230,9 +306,12 @@ const checkUploadQuota = (jti) => {
     if (!rec || rec.date !== today) {
         uploadQuota.set(jti, { count: 1, date: today });
         // 惰性清理过期条目（FC 无可靠 setInterval）
-        if (uploadQuota.size > 1000) {
+        if (uploadQuota.size >= MAX_TRACKED_TOKENS) {
             for (const [k, v] of uploadQuota) {
                 if (v.date !== today) uploadQuota.delete(k);
+            }
+            while (uploadQuota.size >= MAX_TRACKED_TOKENS) {
+                uploadQuota.delete(uploadQuota.keys().next().value);
             }
         }
         return true;
@@ -270,12 +349,13 @@ exports.handler = async function (event, context) {
     const headers = parsedEvent.headers || {};
 
     // 规范化 headers 为小写
-    const hdrs = {};
+    const hdrs = Object.create(null);
     for (const k in headers) hdrs[k.toLowerCase()] = headers[k];
 
     // 推断 method — FC 3.0 HTTP 触发器把 method 放在 requestContext.http.method
     const rc = parsedEvent.requestContext || {};
-    const method = (((rc.http && rc.http.method) || parsedEvent.httpMethod || hdrs['x-http-method-override'] || 'GET') + '').toUpperCase();
+    const method = (((rc.http && rc.http.method) || parsedEvent.httpMethod || 'GET') + '').toUpperCase();
+    const clientIp = getClientIp(parsedEvent, hdrs);
 
     // 🛡 CORS：默认由 FC 控制台「允许跨域」处理，此处不重复设置。
     // 若改用代码级 CORS，取消下面注释块即可 —— corsHeaders 已在下方声明，
@@ -290,7 +370,7 @@ exports.handler = async function (event, context) {
         'access-control-allow-origin': origin || '*',
         'access-control-allow-methods': 'POST, GET, OPTIONS',
         'access-control-allow-headers': 'Content-Type, Authorization',
-        'access-control-allow-credentials': 'true'
+        'vary': 'Origin'
     };
     */
 
@@ -356,6 +436,10 @@ exports.handler = async function (event, context) {
             sendJson(405, { success: false, message: 'Method Not Allowed' });
             return { statusCode, headers: responseHeaders, body: responseBody, isBase64Encoded: false };
         }
+        if (!allowChallengeIssue(clientIp)) {
+            sendJson(429, { success: false, message: 'Too many challenge requests. Try again later.' });
+            return { statusCode, headers: responseHeaders, body: responseBody, isBase64Encoded: false };
+        }
         sendJson(200, {
             success: true,
             challenge: issueChallenge(),
@@ -370,17 +454,12 @@ exports.handler = async function (event, context) {
             sendJson(405, { success: false, message: 'Method Not Allowed' });
             return { statusCode, headers: responseHeaders, body: responseBody, isBase64Encoded: false };
         }
-        // IP 优先取 FC 平台注入的 sourceIp；XFF 最左值可能被客户端伪造，不可直接信任
-        const xff = String(hdrs['x-forwarded-for'] || '').split(',')[0].trim();
-        const rawIp = (rc.http && rc.http.sourceIp) || hdrs['x-real-ip'] || xff || '127.0.0.1';
-        const ip = isValidIp(rawIp) ? rawIp : 'untrusted';
+        const ip = clientIp;
         cleanupLoginAttempts(Date.now());
         if (isIpLocked(ip)) {
-            return { statusCode: 429, headers: { ...corsHeaders, 'content-type': 'application/json', 'cache-control': 'no-store' }, body: JSON.stringify({ success: false, message: 'Too many attempts.' }), isBase64Encoded: false };
-        }
-        // 🔒 PATCH A: 全局锁定（IP 轮换兜底）
-        if (isGlobalLocked()) {
-            return { statusCode: 429, headers: { ...corsHeaders, 'content-type': 'application/json', 'cache-control': 'no-store' }, body: JSON.stringify({ success: false, message: 'Service temporarily locked.' }), isBase64Encoded: false };
+            sendJson(429, { success: false, message: 'Too many attempts. Try again later.' });
+            responseHeaders['retry-after'] = String(Math.ceil(CONFIG.SECURITY.LOCK_DURATION_MS / 1000));
+            return { statusCode, headers: responseHeaders, body: responseBody, isBase64Encoded: false };
         }
         // 4KB 限制必须在 JSON.parse 之前，且用未解码长度先判（不为超大垃圾请求分配 Buffer）
         if (approxBytes > CONFIG.SECURITY.MAX_LOGIN_BODY_SIZE) {
@@ -393,8 +472,12 @@ exports.handler = async function (event, context) {
         try {
             const { user, pass, challenge, nonce } = JSON.parse(bodyBuf.toString());
 
-            // 🔒 PATCH B: 强制 PoW（FC 多实例不共享内存，needsPoW 判断不可靠，改为一律要求）
+            // FC 多实例不共享内存，因此每次登录都要求 PoW。
             if (!verifyPoW(challenge, nonce)) {
+                if (!allowChallengeIssue(ip)) {
+                    sendJson(429, { success: false, message: 'Too many challenge requests. Try again later.' });
+                    return { statusCode, headers: responseHeaders, body: responseBody, isBase64Encoded: false };
+                }
                 sendJson(401, {
                     success: false,
                     message: 'PoW required',
@@ -403,16 +486,24 @@ exports.handler = async function (event, context) {
                 });
                 return { statusCode, headers: responseHeaders, body: responseBody, isBase64Encoded: false };
             }
-            if (user === CONFIG.AUTH_USER && pass === CONFIG.AUTH_PASS) {
+            const userMatches = constantTimeEqual(user, CONFIG.AUTH_USER);
+            const passMatches = constantTimeEqual(pass, CONFIG.AUTH_PASS);
+            if (userMatches && passMatches) {
                 recordLoginAttempt(ip, true);
-                resetGlobalOnSuccess();   // 🔒 PATCH D: 成功登录重置全局计数
                 sendJson(200, { success: true, token: genToken() });
             } else {
                 recordLoginAttempt(ip, false);
-                // 🔒 PATCH C: 全局计数 + 指数退避 + 返回新 challenge
-                recordGlobalFailure();
                 const failCount = loginAttempts.get(ip)?.count || 1;
-                await new Promise((r) => setTimeout(r, getBackoffDelay(failCount)));
+                if (failCount >= CONFIG.SECURITY.MAX_LOGIN_ATTEMPTS) {
+                    sendJson(429, { success: false, message: 'Too many attempts. Try again later.' });
+                    responseHeaders['retry-after'] = String(Math.ceil(CONFIG.SECURITY.LOCK_DURATION_MS / 1000));
+                    return { statusCode, headers: responseHeaders, body: responseBody, isBase64Encoded: false };
+                }
+                if (!allowChallengeIssue(ip)) {
+                    sendJson(429, { success: false, message: 'Too many challenge requests. Try again later.' });
+                    responseHeaders['retry-after'] = String(Math.ceil(getRetryAfterMs(failCount) / 1000));
+                    return { statusCode, headers: responseHeaders, body: responseBody, isBase64Encoded: false };
+                }
                 sendJson(401, {
                     success: false,
                     message: 'Invalid credentials',
@@ -440,13 +531,6 @@ exports.handler = async function (event, context) {
             return { statusCode, headers: responseHeaders, body: responseBody, isBase64Encoded: false };
         }
 
-        // 🔒 PATCH E: 上传配额（per-token 每日限额，防滥用/塞满 OSS）
-        const tokenJti = String(token).split('.')[2];
-        if (!checkUploadQuota(tokenJti)) {
-            sendJson(429, { success: false, message: 'Upload quota exceeded. Try again tomorrow.' });
-            return { statusCode, headers: responseHeaders, body: responseBody, isBase64Encoded: false };
-        }
-
         const contentType = String(hdrs['content-type'] || '').split(';')[0].trim().toLowerCase();
         if (!ALLOWED_MIME_TYPES.has(contentType)) {
             sendJson(400, { success: false, message: 'File type not allowed.' });
@@ -468,6 +552,13 @@ exports.handler = async function (event, context) {
         const mime = detectFileType(bodyBuf);
         if (!mime) {
             sendJson(400, { success: false, message: 'Invalid file content' });
+            return { statusCode, headers: responseHeaders, body: responseBody, isBase64Encoded: false };
+        }
+
+        // 只统计通过基础校验的上传请求，避免无效请求提前耗尽额度。
+        const tokenJti = String(token).split('.')[2];
+        if (!checkUploadQuota(tokenJti)) {
+            sendJson(429, { success: false, message: 'Upload quota exceeded. Try again tomorrow.' });
             return { statusCode, headers: responseHeaders, body: responseBody, isBase64Encoded: false };
         }
 
@@ -499,3 +590,20 @@ exports.handler = async function (event, context) {
     sendJson(404, { success: false, message: 'Not Found' });
     return { statusCode, headers: responseHeaders, body: responseBody, isBase64Encoded: false };
 };
+
+if (process.env.NODE_ENV === 'test') {
+    exports.__test = {
+        CONFIG,
+        allowChallengeIssue,
+        challengeIssues,
+        constantTimeEqual,
+        genToken,
+        getClientIp,
+        issueChallenge,
+        loginAttempts,
+        normalizeCdnDomain,
+        powChallenges,
+        uploadQuota,
+        verifyPoW
+    };
+}

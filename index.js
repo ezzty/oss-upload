@@ -116,6 +116,172 @@ const detectFileType = (buf) => {
     return null;
 };
 
+// 🛡 无损元数据剥离（零依赖、不重编码像素，仅移除隐私元数据段）
+// - JPEG: 移除 APP1(EXIF/XMP)、APP3~APP13(IPTC 等)、APP15、COM；保留 JFIF(APP0)、ICC Profile(APP2)、Adobe(APP14) 及全部图像编码段。
+//         若原图含非正常方向(Orientation 2..8)，回写 36 字节极简 EXIF 头仅保留 Orientation，防止手机竖拍图方向错乱。
+// - PNG:  移除 eXIf、tEXt、zTXt、iTXt、tIME；保留 IHDR/PLTE/IDAT/IEND 及色彩/APNG 块。
+// - WebP: 移除 EXIF、XMP 块，清除 VP8X 标志位并修正 RIFF 长度；保留 ICCP/ALPH/ANIM 等块。
+const readJpegOrientation = (payload) => {
+    if (payload.length < 14) return 1;
+    if (payload[0] !== 0x45 || payload[1] !== 0x78 || payload[2] !== 0x69 ||
+        payload[3] !== 0x66 || payload[4] !== 0x00 || payload[5] !== 0x00) {
+        return 1;
+    }
+    const tiff = payload.subarray(6);
+    const isLE = tiff[0] === 0x49 && tiff[1] === 0x49; // 'II'
+    const isBE = tiff[0] === 0x4D && tiff[1] === 0x4D; // 'MM'
+    if (!isLE && !isBE) return 1;
+    const readU16 = (off) => isLE ? tiff.readUInt16LE(off) : tiff.readUInt16BE(off);
+    const readU32 = (off) => isLE ? tiff.readUInt32LE(off) : tiff.readUInt32BE(off);
+    if (readU16(2) !== 42) return 1;
+    const ifd0 = readU32(4);
+    if (ifd0 + 2 > tiff.length) return 1;
+    const count = readU16(ifd0);
+    for (let i = 0; i < count; i++) {
+        const entryOff = ifd0 + 2 + i * 12;
+        if (entryOff + 12 > tiff.length) break;
+        if (readU16(entryOff) === 0x0112) { // Orientation tag
+            const val = readU16(entryOff + 8);
+            return (val >= 1 && val <= 8) ? val : 1;
+        }
+    }
+    return 1;
+};
+
+const buildMinimalOrientationApp1 = (orientation) => Buffer.from([
+    0xFF, 0xE1, 0x00, 0x22,                   // APP1 marker + length (34)
+    0x45, 0x78, 0x69, 0x66, 0x00, 0x00,       // "Exif\0\0"
+    0x4D, 0x4D, 0x00, 0x2A,                   // TIFF Big-Endian ('MM') + magic 42
+    0x00, 0x00, 0x00, 0x08,                   // IFD0 offset = 8
+    0x00, 0x01,                               // IFD0 entry count = 1
+    0x01, 0x12, 0x00, 0x03,                   // Tag 0x0112 (Orientation), Type SHORT (3)
+    0x00, 0x00, 0x00, 0x01,                   // Count = 1
+    0x00, orientation & 0xFF, 0x00, 0x00,     // Value = orientation
+    0x00, 0x00, 0x00, 0x00                    // Next IFD offset = 0
+]);
+
+const ICC_HEADER = Buffer.from('ICC_PROFILE\0', 'ascii');
+
+const stripJpegMetadata = (buf) => {
+    if (buf.length < 4 || buf[0] !== 0xFF || buf[1] !== 0xD8) return buf;
+    const chunks = [];
+    let orientation = 1;
+    let pos = 2;
+
+    while (pos < buf.length) {
+        if (buf[pos] !== 0xFF) return buf; // 结构异常，安全回退原图
+        let markerPos = pos + 1;
+        while (markerPos < buf.length && buf[markerPos] === 0xFF) markerPos++;
+        if (markerPos >= buf.length) return buf;
+        const marker = buf[markerPos];
+
+        if (marker === 0xDA) {
+            chunks.push(buf.subarray(pos));
+            break;
+        }
+        if (marker === 0xD9) {
+            chunks.push(buf.subarray(pos, markerPos + 1));
+            break;
+        }
+        if ((marker >= 0xD0 && marker <= 0xD8) || marker === 0x01) {
+            chunks.push(buf.subarray(pos, markerPos + 1));
+            pos = markerPos + 1;
+            continue;
+        }
+
+        if (markerPos + 3 > buf.length) return buf;
+        const segLen = buf.readUInt16BE(markerPos + 1);
+        if (segLen < 2) return buf;
+        const segEnd = markerPos + 1 + segLen;
+        if (segEnd > buf.length) return buf;
+
+        const payload = buf.subarray(markerPos + 3, segEnd);
+        if (marker === 0xE1) {
+            if (orientation === 1) orientation = readJpegOrientation(payload);
+        } else if (marker === 0xE2) {
+            if (payload.length >= ICC_HEADER.length && payload.subarray(0, ICC_HEADER.length).equals(ICC_HEADER)) {
+                chunks.push(buf.subarray(pos, segEnd));
+            }
+        } else if (marker === 0xFE || (marker >= 0xE3 && marker <= 0xEF && marker !== 0xEE)) {
+            // 剥离 COM (0xFE)、APP3~APP13 (含 IPTC)、APP15；保留 APP14 (Adobe 色彩空间)
+        } else {
+            chunks.push(buf.subarray(pos, segEnd));
+        }
+
+        pos = segEnd;
+    }
+
+    const head = [buf.subarray(0, 2)]; // SOI
+    if (orientation >= 2 && orientation <= 8) {
+        head.push(buildMinimalOrientationApp1(orientation));
+    }
+    return Buffer.concat([...head, ...chunks]);
+};
+
+const PNG_STRIP_CHUNKS = new Set(['eXIf', 'tEXt', 'zTXt', 'iTXt', 'tIME']);
+
+const stripPngMetadata = (buf) => {
+    if (buf.length < 8) return buf;
+    const chunks = [buf.subarray(0, 8)];
+    let pos = 8;
+    let stripped = false;
+    while (pos + 12 <= buf.length) {
+        const dataLen = buf.readUInt32BE(pos);
+        const totalLen = 12 + dataLen;
+        if (pos + totalLen > buf.length) return buf;
+        const type = buf.toString('ascii', pos + 4, pos + 8);
+        if (PNG_STRIP_CHUNKS.has(type)) {
+            stripped = true;
+        } else {
+            chunks.push(buf.subarray(pos, pos + totalLen));
+        }
+        pos += totalLen;
+        if (type === 'IEND') break;
+    }
+    return stripped ? Buffer.concat(chunks) : buf;
+};
+
+const stripWebpMetadata = (buf) => {
+    if (buf.length < 12) return buf;
+    const chunks = [];
+    let pos = 12;
+    let stripped = false;
+    while (pos + 8 <= buf.length) {
+        const fourcc = buf.toString('ascii', pos, pos + 4);
+        const chunkSize = buf.readUInt32LE(pos + 4);
+        const paddedSize = chunkSize + (chunkSize & 1);
+        const totalLen = 8 + paddedSize;
+        if (pos + totalLen > buf.length) return buf;
+        if (fourcc === 'EXIF' || fourcc === 'XMP ') {
+            stripped = true;
+        } else {
+            chunks.push(Buffer.from(buf.subarray(pos, pos + totalLen)));
+        }
+        pos += totalLen;
+    }
+    if (!stripped) return buf;
+    if (chunks.length > 0 && chunks[0].length >= 18 && chunks[0].toString('ascii', 0, 4) === 'VP8X') {
+        chunks[0][8] &= ~0x0C;
+    }
+    const payload = Buffer.concat(chunks);
+    const header = Buffer.alloc(12);
+    header.write('RIFF', 0, 4, 'ascii');
+    header.writeUInt32LE(4 + payload.length, 4);
+    header.write('WEBP', 8, 4, 'ascii');
+    return Buffer.concat([header, payload]);
+};
+
+const stripMetadata = (buf, mime) => {
+    try {
+        if (mime === 'image/jpeg') return stripJpegMetadata(buf);
+        if (mime === 'image/png') return stripPngMetadata(buf);
+        if (mime === 'image/webp') return stripWebpMetadata(buf);
+    } catch (e) {
+        console.warn('⚠️ stripMetadata fallback:', e.message);
+    }
+    return buf;
+};
+
 // ================= 初始化 OSS =================
 const ossClient = new OSS({
     region: CONFIG.OSS.region,
@@ -572,9 +738,11 @@ exports.handler = async function (event, context) {
         const dd = String(d.getUTCDate()).padStart(2, '0');
         const key = `m/${yy}${mon}${dd}/${randomName}${ext}`;
 
+        const cleanBuf = stripMetadata(bodyBuf, mime);
+
         try {
             const stream = new PassThrough();
-            stream.end(bodyBuf);
+            stream.end(cleanBuf);
             await ossClient.put(key, stream, {
                 headers: { 'Content-Type': mime, 'Cache-Control': 'max-age=2592000' }
             });
@@ -603,6 +771,8 @@ if (process.env.NODE_ENV === 'test') {
         loginAttempts,
         normalizeCdnDomain,
         powChallenges,
+        readJpegOrientation,
+        stripMetadata,
         uploadQuota,
         verifyPoW
     };

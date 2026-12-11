@@ -4,9 +4,9 @@
 
 浏览器登录 → 拿 token → 上传图片 → 返回 Markdown 图片语法。图片存进你自己的 Bucket，通过 CDN 域名对外访问，不依赖任何第三方图床。
 
-- **单文件业务代码**：`index.js` 372 行，零框架、零硬编码，配置全部走环境变量
-- **依赖走 Layer**：`ali-oss` SDK 独立打包，业务代码包仅 5.9 KB
-- **生产级安全**：登录鉴权、Token 防篡改、IP 防爆破、MIME + 魔数双重校验、体积多重防线
+- **单文件业务代码**：`index.js` 零框架、零硬编码，配置全部走环境变量
+- **依赖走 Layer**：`ali-oss` SDK 独立打包，业务代码包仅 ~11 KB
+- **生产级安全**：登录鉴权、Token 防篡改、IP 防爆破、MIME + 魔数双重校验、体积多重防线、**上传前无损剥离 EXIF/GPS 隐私元数据**
 
 ---
 
@@ -124,7 +124,7 @@ Release 附件即开即用，**不需要本地装 Node.js**。想自己构建依
 
 ### 前端对接
 
-前端页面（登录 + 拖拽上传 + Markdown 输出）需要自行准备，只需填你的 API 域名：
+本仓库仅包含后端 FC 代码；前端页面（登录 + 拖拽上传 + Markdown 输出）需要自行准备（作者自用的前端页面独立维护在隔壁的 `tool` 仓库中：`tool/upload.html`），只需填你的 API 域名：
 
 ```javascript
 const _FC_PARTS = ['https://', 'api.your-domain.com'];
@@ -223,6 +223,7 @@ https://img.example.com/m/26j13/ab12cd.jpg?x-oss-process=style/w950
 | **失败锁定** | 同一来源失败 5 次锁 15 分钟，返回 `429` 和 `Retry-After`；不在服务端 sleep 占用执行资源 |
 | **PoW 防重放** | challenge 一次性，`powChallenges.delete()` 用过即废；5 分钟过期 |
 | **上传配额** | per-token 每日 **299 次**（按 jti 计），超限 429；记录表有 1000 条容量上限 |
+| **无损去 EXIF** | 写入 OSS 前纯 JS 二进制剥离 JPEG（`APP1`/`APP3~13`/`APP15`/`COM`）、PNG（`eXIf`/`tEXt`/`zTXt`/`iTXt`/`tIME`）、WebP（`EXIF`/`XMP `）隐私元数据；不重编码像素（0% 画质损失），保留 `ICC_PROFILE` 广色域，旋转照片自动回写 36 字节极简 `Orientation` 头防横置 |
 | **安全响应头** | `X-Content-Type-Options: nosniff` + HSTS + `Cache-Control: no-store`（token 响应不被中间层缓存） |
 
 ### ⚠️ 关于「防重放」—— 分清两种
